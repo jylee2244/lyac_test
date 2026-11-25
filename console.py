@@ -31,7 +31,7 @@ import base64
 
 import protocol as P
 from protocol import RemoteControlType, ResultCode, recv_frame, send_frame
-from crypto import AesCipher
+from crypto import AesCipher, sign_hello
 
 
 class Console:
@@ -41,6 +41,7 @@ class Console:
         self.sig_port = sig_port
         self.reader = None
         self.writer = None
+        self.psk = psk
         self.cipher = AesCipher(psk) if psk else None
 
     def log(self, *a):
@@ -48,8 +49,9 @@ class Console:
 
     async def connect(self):
         self.reader, self.writer = await asyncio.open_connection(self.relay_host, self.sig_port)
-        await send_frame(self.writer, {"type": "HELLO", "role": "console",
-                                       "admin_id": self.admin_id}, self.cipher)
+        hello = sign_hello(self.psk, {"type": "HELLO", "role": "console",
+                                      "admin_id": self.admin_id})
+        await send_frame(self.writer, hello, self.cipher)
 
     async def close(self):
         if self.writer:
@@ -81,7 +83,7 @@ class Console:
         if not ready or ready.get("type") != "TUNNEL_READY":
             w.close()
             raise RuntimeError(f"tunnel not ready: {ready}")
-        # 터널 op 는 AuthKey 파생 키로 암호화(릴레이도 못 읽음)
+        # 터널 op 는 AuthKey 파생 키로 암호화(※ AuthKey 는 릴레이가 발급하므로 E2E 아님)
         tun_cipher = AesCipher(resp.AuthKey) if self.cipher else None
         return r, w, tun_cipher
 

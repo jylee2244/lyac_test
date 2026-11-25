@@ -109,6 +109,25 @@ class RemoteCommandPermission:
         )
 
 
+# --- 제어 유형별 허용 터널 op ------------------------------------------------
+#   세션은 RemoteControlType 하나로 승인되므로, 터널 안에서 실행 가능한 op 도
+#   그 유형에 속한 것만 허용한다. (예: FileExplorer 세션에서 exec 불가)
+#   "ping" 은 모든 유형에서 허용.
+ALLOWED_OPS: dict[int, frozenset[str]] = {
+    RemoteControlType.PcControl: frozenset({"exec"}),
+    RemoteControlType.FileExplorer: frozenset({"list_dir", "stat", "read_file", "write_file"}),
+    RemoteControlType.RegistryManagement: frozenset({"reg_list", "reg_get", "reg_set", "reg_delete"}),
+    RemoteControlType.ProcessManagement: frozenset({"list_proc", "kill"}),
+    RemoteControlType.PcPowerOff: frozenset(),
+    RemoteControlType.PcPowerReboot: frozenset(),
+}
+COMMON_OPS = frozenset({"ping"})
+
+
+def is_op_allowed(control_type: int, op: str) -> bool:
+    return op in COMMON_OPS or op in ALLOWED_OPS.get(int(control_type), frozenset())
+
+
 # ============================================================================
 # 길이 접두(4바이트 big-endian) + JSON 프레이밍
 #   - 사람이 읽기 쉬운 평문 JSON (테스트/디버깅 목적)

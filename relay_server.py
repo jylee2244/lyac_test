@@ -17,11 +17,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import secrets
+import time
 from dataclasses import dataclass, field
 
 import protocol as P
 from protocol import ResultCode, recv_frame, send_frame
-from crypto import AesCipher
+from crypto import HELLO_MAX_SKEW, AesCipher, verify_hello
+
+HELLO_TIMEOUT = 10      # 접속 후 첫 프레임(HELLO)까지 허용 시간(초)
+PAIR_TTL = 30           # 세션 발급 후 양쪽 터널이 붙어야 하는 시간(초)
+PAIR_WAIT = 15          # 콘솔 측이 에이전트 측 접속을 기다리는 시간(초)
 
 
 @dataclass
@@ -39,6 +44,7 @@ class TunnelSession:
     control_type: int
     agent_side: asyncio.Future = field(default_factory=asyncio.Future)
     console_side: asyncio.Future = field(default_factory=asyncio.Future)
+    expire_handle: asyncio.TimerHandle | None = None
 
 
 class RelayServer:
@@ -48,8 +54,11 @@ class RelayServer:
         self.tun_port = tun_port
         self.agents: dict[str, AgentConn] = {}
         self.sessions: dict[str, TunnelSession] = {}
-        # PSK 가 있으면 시그널링/터널 핸드셰이크 프레임을 AES 로 암호화
+        # PSK 가 있으면 시그널링/터널 핸드셰이크 프레임을 AES 로 암호화하고
+        # HELLO 를 HMAC 으로 인증한다.
+        self.psk = psk
         self.cipher = AesCipher(psk) if psk else None
+        self._seen_nonces: dict[str, float] = {}   # nonce -> 만료 시각(재전송 방지)
 
     # -- 로그 -----------------------------------------------------------------
     @staticmethod
@@ -59,10 +68,41 @@ class RelayServer:
     # ========================================================================
     # 시그널링
     # ========================================================================
+    async def _recv_hello(self, reader, writer, what: str):
+        """첫 프레임을 시간 제한 안에 받는다. 실패(타임아웃/복호화/파싱) 시 None."""
+        peer = writer.get_extra_info("peername")
+        try:
+            return await asyncio.wait_for(recv_frame(reader, self.cipher), HELLO_TIMEOUT)
+        except Exception as e:
+            self.log(f"{what} handshake failed from {peer}: {type(e).__name__}")
+            return None
+
+    def _check_hello_auth(self, hello) -> tuple[bool, str]:
+        if not self.psk:
+            return True, "no-psk"
+        ok, reason = verify_hello(self.psk, hello)
+        if not ok:
+            return False, reason
+        now = time.time()
+        # 만료된 nonce 정리 후 재사용 여부 확인
+        for n in [n for n, exp in self._seen_nonces.items() if exp < now]:
+            del self._seen_nonces[n]
+        nonce = hello["nonce"]
+        if nonce in self._seen_nonces:
+            return False, "replayed nonce"
+        self._seen_nonces[nonce] = now + 2 * HELLO_MAX_SKEW
+        return True, "ok"
+
     async def handle_signaling(self, reader, writer):
         peer = writer.get_extra_info("peername")
-        hello = await recv_frame(reader, self.cipher)
+        hello = await self._recv_hello(reader, writer, "signaling")
         if not hello or hello.get("type") != "HELLO":
+            writer.close()
+            return
+        ok, reason = self._check_hello_auth(hello)
+        if not ok:
+            self.log(f"AUTH FAIL from {peer} role={hello.get('role')}: {reason}")
+            await send_frame(writer, {"type": "ERROR", "message": "auth failed"}, self.cipher)
             writer.close()
             return
         role = hello.get("role")
@@ -75,7 +115,19 @@ class RelayServer:
 
     # -- 에이전트 상주 연결 ---------------------------------------------------
     async def _serve_agent(self, hello, reader, writer):
-        agent_key = hello["agent_key"]
+        agent_key = hello.get("agent_key")
+        if not agent_key:
+            writer.close()
+            return
+        # 같은 agent_key 가 이미 온라인이면 거부(기존 연결 덮어쓰기=사칭 방지)
+        existing = self.agents.get(agent_key)
+        if existing is not None and not existing.writer.is_closing():
+            self.log(f"DENY duplicate agent_key: {agent_key}")
+            await send_frame(writer, {"type": "ERROR",
+                                      "message": f"agent_key already online: {agent_key}"},
+                             self.cipher)
+            writer.close()
+            return
         perm_raw = hello.get("permission") or {}
         permission = P.RemoteCommandPermission(
             UseRemote=perm_raw.get("UseRemote", True),
@@ -179,7 +231,10 @@ class RelayServer:
             return
         # 승인 -> 터널 세션 발급 (AuthKey 핸드셰이크)
         auth_key = secrets.token_hex(16)
-        self.sessions[auth_key] = TunnelSession(auth_key, agent_key, control_type)
+        sess = TunnelSession(auth_key, agent_key, control_type)
+        sess.expire_handle = asyncio.get_running_loop().call_later(
+            PAIR_TTL, self._expire_session, auth_key)
+        self.sessions[auth_key] = sess
         # 에이전트에게 터널 열라고 지시
         await send_frame(conn.writer, {"type": "OPEN_TUNNEL", "request_id": rid,
                                        "auth_key": auth_key,
@@ -222,33 +277,52 @@ class RelayServer:
     # ========================================================================
     # 터널 (바이트 중계)
     # ========================================================================
+    def _expire_session(self, auth_key: str):
+        """PAIR_TTL 안에 짝이 맞지 않은 세션 폐기(붙어 있던 쪽 연결도 닫음)."""
+        sess = self.sessions.pop(auth_key, None)
+        if sess is None:
+            return
+        self.log(f"session expired (unpaired) auth={auth_key[:8]}…")
+        for fut in (sess.agent_side, sess.console_side):
+            if fut.done() and not fut.cancelled():
+                fut.result()[1].close()
+
     async def handle_tunnel(self, reader, writer):
-        hello = await recv_frame(reader, self.cipher)
-        if not hello or "auth_key" not in hello or "role" not in hello:
+        hello = await self._recv_hello(reader, writer, "tunnel")
+        role = hello.get("role") if isinstance(hello, dict) else None
+        auth_key = hello.get("auth_key") if isinstance(hello, dict) else None
+        if role not in ("agent", "console") or not isinstance(auth_key, str):
             writer.close()
             return
-        auth_key = hello["auth_key"]
-        role = hello["role"]
         sess = self.sessions.get(auth_key)
-        if sess is None:
+        fut = None if sess is None else (
+            sess.agent_side if role == "agent" else sess.console_side)
+        # 없는/만료된 키, 또는 같은 역할로 두 번째 접속 -> 거부
+        if fut is None or fut.done():
+            self.log(f"TUNNEL_DENIED role={role} auth={auth_key[:8]}…")
             await send_frame(writer, {"type": "TUNNEL_DENIED"}, self.cipher)
             writer.close()
             return
-        fut = sess.agent_side if role == "agent" else sess.console_side
-        if not fut.done():
-            fut.set_result((reader, writer))
+        fut.set_result((reader, writer))
         # 양쪽이 모두 붙으면 파이프 시작 (콘솔 쪽에서 트리거)
         if role == "console":
             try:
-                a_reader, a_writer = await asyncio.wait_for(sess.agent_side, timeout=15)
+                a_reader, a_writer = await asyncio.wait_for(
+                    asyncio.shield(sess.agent_side), timeout=PAIR_WAIT)
             except asyncio.TimeoutError:
                 writer.close()
                 return
+            # 짝이 맞았으면 즉시 세션 폐기 -> AuthKey 는 1회용
+            if self.sessions.pop(auth_key, None) is None:   # 그 사이 만료됨
+                writer.close()
+                a_writer.close()
+                return
+            if sess.expire_handle:
+                sess.expire_handle.cancel()
             self.log(f"tunnel paired auth={auth_key[:8]}… "
                      f"({P.control_type_name(sess.control_type)})")
             await send_frame(writer, {"type": "TUNNEL_READY"}, self.cipher)
             await self._pipe(a_reader, a_writer, reader, writer)
-            self.sessions.pop(auth_key, None)
             self.log(f"tunnel closed auth={auth_key[:8]}…")
 
     @staticmethod
@@ -275,6 +349,8 @@ class RelayServer:
         sig = await asyncio.start_server(self.handle_signaling, self.host, self.sig_port)
         tun = await asyncio.start_server(self.handle_tunnel, self.host, self.tun_port)
         self.log(f"signaling on {self.host}:{self.sig_port}, tunnel on {self.host}:{self.tun_port}")
+        if not self.psk:
+            self.log("WARNING: --psk 미지정 — 인증 없음·평문 전송. 신뢰된 루프백 테스트에서만 사용하세요.")
         async with sig, tun:
             await asyncio.gather(sig.serve_forever(), tun.serve_forever())
 

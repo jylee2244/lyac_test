@@ -93,13 +93,27 @@ bash build.sh        # dist/relay, dist/agent, dist/console, dist/remote-support
 
 ## 추가 기능
 - **전송 AES 암호화**: 모든 노드에 `--psk <키>` 동일 지정 시 시그널링은 PSK로,
-  터널 op 는 세션 AuthKey 파생키로 암호화(릴레이도 못 읽는 E2E). `crypto.py`.
+  터널 op 는 세션 AuthKey 파생키로 암호화. `crypto.py`.
+  ※ AuthKey 는 릴레이가 발급하므로 릴레이는 터널 내용을 복호화할 수 있습니다(E2E 아님).
 - **그룹 관리**: `console exec-group --agents a,b,c --command ...`, 대화형
   `console manage` 메뉴(다중 선택/전체 `*`).
 - **Windows 실제 레지스트리**: 에이전트 `--real-registry` (winreg). 미지정 시 시뮬레이션.
 - 설치·운영 상세는 **INSTALL_AND_OPERATIONS.md** 참고.
 
+## 보안 동작
+- **op 제한**: 터널 안에서는 세션이 승인된 `RemoteControlType` 의 op 만 실행
+  (`protocol.ALLOWED_OPS`). 예: FileExplorer 세션에서 `exec` → `DENIED_BY_POLICY`.
+- **에이전트 자체 정책**: 에이전트도 동의 단계와 전원 명령에서 자기 정책을 다시 확인하고,
+  직접 동의한 `request_id`·유형과 일치하는 `OPEN_TUNNEL` 에만 터널을 엽니다.
+- **HELLO 인증(`--psk`)**: HELLO 에 `ts`/`nonce`/`mac`(HMAC-SHA256) 추가.
+  위조·변조·재전송(60초 오차, nonce 1회용)은 `ERROR auth failed` 로 거부.
+  PSK 는 모든 노드 공용이므로 역할(콘솔/에이전트) 구분까지는 보장하지 않습니다.
+- **agent_key 중복 등록 거부**: 온라인인 키로 다시 등록하면 거부(사칭 방지).
+- **터널 세션**: AuthKey 는 짝이 맞는 즉시 폐기(1회용), 역할별 1회 접속,
+  30초 안에 짝이 안 맞으면 만료. 첫 프레임은 10초 안에 와야 합니다.
+- `--psk` 미지정 시 인증·암호화가 없으므로 릴레이가 경고를 출력합니다.
+
 ## 원본과의 차이(의도된 단순화)
-- 전송 구간 암호화 없음(원본은 AES/ARIA). 테스트 가독성을 위해 평문 JSON.
+- 기본은 평문 JSON(테스트 가독성). `--psk` 지정 시 AES-CBC 암호화 + HELLO HMAC 인증.
 - 서버 인증/세션/계정 체계 없음. AuthKey는 터널 매칭용 1회 토큰만.
 - 전원 제어는 기본 시뮬레이션(컨테이너 보호).

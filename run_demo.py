@@ -88,6 +88,48 @@ async def main():
     banner("10) 전원 제어(그룹, reboot) — pc-01·pc-02 (시뮬레이션)")
     print(await c.power(["pc-01", "pc-02"], "reboot"))
 
+    # ---------------- 보안 강화 검증 ----------------
+    banner("11) op 제한: FileExplorer 세션에서 exec 시도 → 거부")
+    resp = await c.request_remote("pc-01", RT.FileExplorer, "파일 탐색", True)
+    r, w, tc = await c._open_executor(resp)
+    await P.send_frame(w, {"op": "exec", "command": "id"}, tc)
+    print(await P.recv_frame(r, tc))
+    await P.send_frame(w, {"op": "list_dir", "path": "/"}, tc)
+    print("같은 세션의 list_dir ok =", (await P.recv_frame(r, tc)).get("ok"))
+    w.close()
+
+    banner("12) AuthKey 1회용: 사용이 끝난 AuthKey 로 터널 재접속 → TUNNEL_DENIED")
+    resp = await c.request_remote("pc-01", RT.PcControl, "재사용 테스트", True)
+    r, w, tc = await c._open_executor(resp)
+    await P.send_frame(w, {"op": "ping"}, tc)
+    await P.recv_frame(r, tc)
+    w.close()
+    r2, w2 = await asyncio.open_connection(HOST, resp.Port)
+    await P.send_frame(w2, {"role": "console", "auth_key": resp.AuthKey}, c.cipher)
+    print(await P.recv_frame(r2, c.cipher))
+    w2.close()
+
+    banner("13) agent_key 사칭: 온라인인 pc-01 과 같은 키로 등록 → 거부")
+    await Agent("pc-01", HOST, SIG, psk=PSK).run()
+    print("온라인 목록(변화 없어야 함):", await c.list_agents())
+
+    banner("14) HELLO 인증(PSK 모드): 위조 MAC / 재전송(replay) → 거부")
+    if not PSK:
+        print("PSK 미지정 → 건너뜀 (DEMO_PSK=... 로 실행 시 검증)")
+    else:
+        from crypto import sign_hello
+        hello = sign_hello(PSK, {"type": "HELLO", "role": "console", "admin_id": "x"})
+        forged = dict(hello, admin_id="evil")            # 서명 후 필드 변조
+        for label, h in (("forged", forged), ("first", hello), ("replay", hello)):
+            rr, ww = await asyncio.open_connection(HOST, SIG)
+            await P.send_frame(ww, h, c.cipher)
+            await P.send_frame(ww, {"type": "LIST_AGENTS"}, c.cipher)
+            try:
+                print(f"  {label:7s} ->", await asyncio.wait_for(P.recv_frame(rr, c.cipher), 3))
+            except Exception as e:
+                print(f"  {label:7s} ->", type(e).__name__)
+            ww.close()
+
     await c.close()
     banner("데모 완료")
     relay_task.cancel()

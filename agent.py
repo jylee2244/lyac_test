@@ -31,7 +31,9 @@ import sys
 
 import protocol as P
 from protocol import ResultCode, recv_frame, send_frame
-from crypto import AesCipher
+from crypto import AesCipher, sign_hello
+
+GRANT_TTL = 60  # 동의 후 OPEN_TUNNEL 이 와야 하는 시간(초)
 
 IS_WINDOWS = platform.system() == "Windows"
 if IS_WINDOWS:
@@ -53,7 +55,10 @@ class Agent:
         self.auto_confirm = auto_confirm
         self.allow_real_power = allow_real_power
         self.force_decline = force_decline
+        self.psk = psk
         self.cipher = AesCipher(psk) if psk else None
+        # 이 에이전트가 직접 동의한 요청만 터널을 연다: request_id -> control_type
+        self._granted: dict[str, int] = {}
         # Windows 에서 --real-registry 지정 시 winreg 사용(기본은 시뮬레이션)
         self.use_real_registry = use_real_registry and winreg is not None
         self.reg_file = reg_file or os.path.join(
@@ -68,9 +73,17 @@ class Agent:
         reader, writer = await asyncio.open_connection(self.relay_host, self.sig_port)
         perm = {"UseRemote": self.permission.UseRemote,
                 "RemoteControlType": {str(k): v for k, v in self.permission.RemoteControlType.items()}}
-        await send_frame(writer, {"type": "HELLO", "role": "agent",
-                                  "agent_key": self.agent_key, "permission": perm}, self.cipher)
-        reg = await recv_frame(reader, self.cipher)
+        hello = sign_hello(self.psk, {"type": "HELLO", "role": "agent",
+                                      "agent_key": self.agent_key, "permission": perm})
+        await send_frame(writer, hello, self.cipher)
+        try:
+            reg = await recv_frame(reader, self.cipher)
+        except Exception as e:      # PSK 불일치 등으로 복호화 실패
+            reg = {"type": "ERROR", "message": f"{type(e).__name__}"}
+        if not reg or reg.get("type") != "REGISTERED":
+            self.log("registration rejected:", reg)
+            writer.close()
+            return
         self.log("registered:", reg)
         try:
             while True:
@@ -95,7 +108,10 @@ class Agent:
             AgentKey=msg["AgentKey"], ConfirmMessage=msg["ConfirmMessage"],
             IsUseConfirm=msg["IsUseConfirm"], RemoteControlType=ct)
         accepted, reason = True, "auto"
-        if self.force_decline:
+        # 릴레이의 정책 체크와 별개로 에이전트 자신의 정책도 확인(심층 방어)
+        if not self.permission.has_permission(ct):
+            accepted, reason = False, "denied-by-agent-policy"
+        elif self.force_decline:
             accepted, reason = False, "force-decline(demo)"
         elif req.IsUseConfirm:
             self.log(f"[동의 요청] admin={msg.get('admin_id')} "
@@ -111,12 +127,23 @@ class Agent:
                 accepted = ans.strip().lower() in ("y", "yes")
                 reason = "user-accepted" if accepted else "user-declined"
         self.log(f"[동의 결과] accepted={accepted} ({reason})")
+        if accepted:
+            rid = msg["request_id"]
+            self._granted[rid] = ct
+            asyncio.get_running_loop().call_later(GRANT_TTL, self._granted.pop, rid, None)
         await send_frame(writer, {"type": "CONFIRM_RESULT", "request_id": msg["request_id"],
                                   "accepted": accepted, "reason": reason}, self.cipher)
 
     # -- 전원 제어 (RemotePcPowerPushResponse) --------------------------------
     async def _on_power(self, msg, writer):
         action = msg["action"]
+        ptype = P.RemoteControlType.PcPowerOff if action == "off" else P.RemoteControlType.PcPowerReboot
+        if not self.permission.has_permission(ptype):
+            self.log(f"[전원 제어] 거부(agent policy) action={action}")
+            await send_frame(writer, {"type": "POWER_RESULT", "request_id": msg["request_id"],
+                                      "AgentKey": self.agent_key,
+                                      "Result": ResultCode.DENIED_BY_POLICY}, self.cipher)
+            return
         self.log(f"[전원 제어] action={action} "
                  f"(real={self.allow_real_power})")
         if self.allow_real_power and not IS_WINDOWS:
@@ -133,13 +160,19 @@ class Agent:
     async def _open_tunnel(self, msg):
         auth_key = msg["auth_key"]
         ct = int(msg["control_type"])
+        # 직접 동의한 request_id·유형과 일치하는 경우에만 터널을 연다(1회용)
+        granted = self._granted.pop(msg.get("request_id"), None)
+        if granted is None or granted != ct:
+            self.log(f"OPEN_TUNNEL 거부: 동의 기록 없음/유형 불일치 "
+                     f"(rid={msg.get('request_id')}, type={P.control_type_name(ct)})")
+            return
         try:
             r, w = await asyncio.open_connection(msg["relay_ip"], msg["relay_port"])
         except Exception as e:
             self.log("tunnel connect failed:", e)
             return
         await send_frame(w, {"role": "agent", "auth_key": auth_key}, self.cipher)
-        # 터널 op 프레임은 AuthKey 로 파생한 키로 암호화(릴레이도 못 읽는 E2E)
+        # 터널 op 프레임은 AuthKey 로 파생한 키로 암호화(※ AuthKey 는 릴레이가 발급하므로 E2E 아님)
         tun_cipher = AesCipher(auth_key) if self.cipher else None
         self.log(f"tunnel up ({P.control_type_name(ct)})")
         try:
@@ -157,6 +190,11 @@ class Agent:
 
     async def _dispatch(self, control_type, req):
         op = req.get("op")
+        # 세션이 승인된 RemoteControlType 에 속한 op 만 허용
+        if not P.is_op_allowed(control_type, op):
+            self.log(f"op 거부: {op!r} 는 {P.control_type_name(control_type)} 세션에서 허용되지 않음")
+            return {"ok": False, "Result": ResultCode.DENIED_BY_POLICY,
+                    "error": f"op '{op}' not allowed for {P.control_type_name(control_type)}"}
         try:
             # --- PcControl: 셸 명령 ---
             if op == "exec":
