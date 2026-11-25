@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+fake_registry_*.json
+build/
+dist/
+*.spec
